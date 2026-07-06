@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>上海电机学院临港校区 - PM2.5实时监测</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script src="https://unpkg.com/leaflet.heat@0.2.0/dist/leaflet-heat.js"></script>
+    <style>
+        html, body { margin: 0; padding: 0; height: 100%; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; }
+        #map { height: 100vh; width: 100%; }
+        .control-panel {
+            position: absolute; top: 52px; right: 10px;
+            background: white; padding: 12px; border-radius: 8px;
+            box-shadow: 0 0 12px rgba(0,0,0,0.2); z-index: 1000; min-width: 180px;
+        }
+        .control-panel button {
+            width: 100%; margin: 6px 0; padding: 8px 12px; cursor: pointer;
+            border: 1px solid #ccc; border-radius: 4px; background: #f8f8f8;
+            transition: all 0.2s; font-size: 14px;
+        }
+        .control-panel button:hover { background: #e8e8e8; }
+        .control-panel button.active { background: #0052d9; color: white; border-color: #0052d9; }
+        .status-box {
+            position: absolute; top: 52px; left: 10px;
+            background: white; padding: 10px 14px; border-radius: 8px;
+            box-shadow: 0 0 12px rgba(0,0,0,0.2); font-size: 14px;
+            z-index: 1000; max-width: 320px; line-height: 1.6;
+        }
+        .ok { color: #00B42A; }
+        .bad { color: #F53F3F; }
+        .muted { color: #666; }
+        .legend {
+            position: absolute; bottom: 20px; left: 10px;
+            background: white; padding: 10px 12px; border-radius: 8px;
+            box-shadow: 0 0 12px rgba(0,0,0,0.2); z-index: 1000;
+            font-size: 13px; line-height: 1.8;
+        }
+        .dot { display: inline-block; width: 12px; height: 12px; border-radius: 50%; margin-right: 8px; }
+        .title-bar {
+            position: absolute; top: 0; left: 0; right: 0;
+            background: linear-gradient(135deg, #0052d9, #00a870);
+            color: white; padding: 8px 20px; z-index: 1001;
+            display: flex; align-items: center; justify-content: space-between;
+            font-size: 15px; box-shadow: 0 2px 8px rgba(0,0,0,0.3);
+        }
+        .title-bar .subtitle { font-size: 12px; opacity: 0.85; }
+    </style>
+</head>
+<body>
+    <div class="title-bar">
+        <div>
+            <strong>PM2.5 实时监测系统</strong>
+            <span class="subtitle">上海电机学院临港校区</span>
+        </div>
+        <div class="subtitle">基于 ESP32 + Flask + Leaflet</div>
+    </div>
+    <div class="status-box" id="statusBox">
+        <div><strong>系统状态：</strong><span id="connState" class="muted">正在初始化...</span></div>
+        <div><strong>最近更新：</strong><span id="lastUpdate">--</span></div>
+        <div><strong>设备数量：</strong><span id="deviceCount">0</span></div>
+        <div><strong>显示模式：</strong><span id="viewMode">标记点</span></div>
+    </div>
+    <div class="control-panel">
+        <button id="btn-marker" class="active">显示标记点</button>
+        <button id="btn-heat">显示热力图</button>
+        <button id="btn-refresh">手动刷新</button>
+        <button id="btn-simulate" style="background:#e6f7ee;border-color:#52c41a;color:#389e0d;">模拟上传数据</button>
+    </div>
+    <div class="legend">
+        <div><span class="dot" style="background:#36cfc9;"></span>优：PM2.5 &le; 35</div>
+        <div><span class="dot" style="background:#ffd666;"></span>中：35 &lt; PM2.5 &le; 75</div>
+        <div><span class="dot" style="background:#ff4d4f;"></span>差：PM2.5 &gt; 75</div>
+    </div>
+    <div id="map"></div>
+    <script>
+        let latestData = [];
+        let historyData = [];
+        let currentMode = "marker";
+        const map = L.map("map").setView([30.9067, 121.9029], 17);
+        L.tileLayer(
+            "https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}",
+            { subdomains: ["1","2","3","4"] }
+        ).addTo(map);
+        let markerLayer = L.layerGroup().addTo(map);
+        let heatLayer = null;
+        function setStatus(text, ok) {
+            if (ok === undefined) ok = true;
+            var el = document.getElementById("connState");
+            el.textContent = text;
+            el.className = ok ? "ok" : "bad";
+        }
+        function setLastUpdate(t) {
+            document.getElementById("lastUpdate").textContent = t || "--";
+        }
+        function updateDeviceCount() {
+            document.getElementById("deviceCount").textContent = latestData.length;
+        }
+        function updateViewModeText() {
+            document.getElementById("viewMode").textContent = currentMode === "marker" ? "标记点" : "热力图";
+        }
+        function getMarkerStyle(v) {
+            if (v <= 35) return { color: "#36cfc9", radius: 8, fillOpacity: 0.8 };
+            if (v <= 75) return { color: "#ffd666", radius: 12, fillOpacity: 0.8 };
+            return { color: "#ff4d4f", radius: 16, fillOpacity: 0.8 };
+        }
+        function renderMarkers() {
+            currentMode = "marker";
+            updateViewModeText();
+            markerLayer.clearLayers();
+            if (heatLayer && map.hasLayer(heatLayer)) { map.removeLayer(heatLayer); }
+            latestData.forEach(function(item) {
+                var s = getMarkerStyle(item.pm25);
+                var marker = L.circleMarker([item.lat, item.lng], {
+                    radius: s.radius, color: s.color, fillColor: s.color,
+                    fillOpacity: s.fillOpacity, weight: 2
+                });
+                marker.bindPopup(
+                    '<div style="font-size:14px;line-height:1.8;">' +
+                    '<strong>设备：</strong>' + item.device_id + '<br>' +
+                    '<strong>PM2.5：</strong>' + item.pm25 + ' \u03bcg/m\u00b3<br>' +
+                    '<strong>设备时间：</strong>' + (item.timestamp || "-") + '<br>' +
+                    '<strong>接收时间：</strong>' + item.created_at +
+                    '</div>'
+                );
+                marker.addTo(markerLayer);
+            });
+        }
+        function renderHeatmap() {
+            currentMode = "heat";
+            updateViewModeText();
+            markerLayer.clearLayers();
+            var heatData = historyData.map(function(item) {
+                var intensity = Math.min(Math.max(item.pm25, 0) / 100.0, 1.0);
+                return [item.lat, item.lng, intensity];
+            });
+            if (heatLayer && map.hasLayer(heatLayer)) { map.removeLayer(heatLayer); }
+            heatLayer = L.heatLayer(heatData, { radius: 35, blur: 25, maxZoom: 18 }).addTo(map);
+        }
+        async function loadInitialData() {
+            try {
+                var latestRes = await fetch("/api/latest?t=" + Date.now());
+                var historyRes = await fetch("/api/history?limit=500&t=" + Date.now());
+                if (!latestRes.ok) throw new Error("latest failed");
+                if (!historyRes.ok) throw new Error("history failed");
+                latestData = await latestRes.json();
+                historyData = await historyRes.json();
+                updateDeviceCount();
+                setLastUpdate(new Date().toLocaleTimeString());
+                if (currentMode === "heat") { renderHeatmap(); }
+                else { renderMarkers(); }
+                setStatus(latestData.length > 0 ? "数据加载成功" : "等待设备上线...", true);
+            } catch (err) {
+                console.error(err);
+                setStatus("加载失败：" + err.message, false);
+            }
+        }
+        function upsertLatest(item) {
+            var idx = latestData.findIndex(function(x) { return x.device_id === item.device_id; });
+            if (idx >= 0) { latestData[idx] = item; }
+            else { latestData.push(item); }
+        }
+        function appendHistory(item) {
+            historyData.unshift(item);
+            if (historyData.length > 1000) { historyData = historyData.slice(0, 1000); }
+        }
+        function connectSSE() {
+            var es = new EventSource("/api/stream");
+            es.onopen = function() { setStatus("实时连接已建立", true); };
+            es.onmessage = function(event) {
+                try {
+                    var msg = JSON.parse(event.data);
+                    if (msg.type === "connected") { return; }
+                    if (msg.type === "new_data") {
+                        var item = msg.data;
+                        upsertLatest(item);
+                        appendHistory(item);
+                        updateDeviceCount();
+                        setLastUpdate(new Date().toLocaleTimeString());
+                        if (currentMode === "heat") { renderHeatmap(); }
+                        else { renderMarkers(); }
+                    }
+                } catch (e) { console.error("SSE parse error", e); }
+            };
+            es.onerror = function() { setStatus("连接异常，自动重连中...", false); };
+        }
+        document.getElementById("btn-marker").onclick = function() {
+            this.classList.add("active");
+            document.getElementById("btn-heat").classList.remove("active");
+            renderMarkers();
+        };
+        document.getElementById("btn-heat").onclick = function() {
+            this.classList.add("active");
+            document.getElementById("btn-marker").classList.remove("active");
+            renderHeatmap();
+        };
+        document.getElementById("btn-refresh").onclick = async function() { await loadInitialData(); };
+        document.getElementById("btn-simulate").onclick = async function() {
+            try {
+                var res = await fetch("/api/simulate", { method: "POST" });
+                var data = await res.json();
+                console.log("[SIM]", data);
+            } catch (e) { console.error("simulate failed", e); }
+        };
+        async function start() {
+            await loadInitialData();
+            connectSSE();
+        }
+        window.onload = start;
+    </script>
+</body>
+</html>
